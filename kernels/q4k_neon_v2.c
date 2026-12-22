@@ -1,4 +1,5 @@
 #include "q4k_common.h"
+#if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
 
 /*
@@ -15,9 +16,9 @@
  *     (q4k_gemv_2row_neon_v2) that shares block_q8_K loads across 2 weight rows.
  */
 
-static inline void unpack_scales_mins_vec(const uint8_t *restrict sc_bytes,
-                                          int16x8_t *restrict scales16,
-                                          int16x8_t *restrict mins16) {
+static inline void unpack_scales_mins_vec(const uint8_t *Q4K_RESTRICT sc_bytes,
+                                          int16x8_t *Q4K_RESTRICT scales16,
+                                          int16x8_t *Q4K_RESTRICT mins16) {
     static const uint32_t kmask1 = 0x3f3f3f3f;
     static const uint32_t kmask2 = 0x0f0f0f0f;
     static const uint32_t kmask3 = 0x03030303;
@@ -72,8 +73,8 @@ static inline void unpack_scales_mins_vec(const uint8_t *restrict sc_bytes,
     } while (0)
 
 float q4k_dot_neon_v2(int n_blocks,
-                      const block_q4_K *restrict x,
-                      const block_q8_K *restrict y) {
+                      const block_q4_K *Q4K_RESTRICT x,
+                      const block_q8_K *Q4K_RESTRICT y) {
     const uint8x16_t m4b = vdupq_n_u8(0x0f);
     float sumf = 0.0f;
 
@@ -89,8 +90,8 @@ float q4k_dot_neon_v2(int n_blocks,
         const float yd = y[i].d;
         sumf -= (yd * fp16_to_fp32(x[i].dmin)) * (float)vaddvq_s32(mprod);
 
-        const uint8_t *restrict q4 = x[i].qs;
-        const int8_t  *restrict q8 = y[i].qs;
+        const uint8_t *Q4K_RESTRICT q4 = x[i].qs;
+        const int8_t  *Q4K_RESTRICT q8 = y[i].qs;
         int32x4_t acc0 = vdupq_n_s32(0);
         int32x4_t acc1 = vdupq_n_s32(0);
 
@@ -133,11 +134,11 @@ float q4k_dot_neon_v2(int n_blocks,
     } while (0)
 
 void q4k_gemv_2row_neon_v2(int n_blocks,
-                           const block_q4_K *restrict x0,
-                           const block_q4_K *restrict x1,
-                           const block_q8_K *restrict y,
-                           float *restrict out0,
-                           float *restrict out1) {
+                           const block_q4_K *Q4K_RESTRICT x0,
+                           const block_q4_K *Q4K_RESTRICT x1,
+                           const block_q8_K *Q4K_RESTRICT y,
+                           float *Q4K_RESTRICT out0,
+                           float *Q4K_RESTRICT out1) {
     const uint8x16_t m4b = vdupq_n_u8(0x0f);
     float sumf0 = 0.0f;
     float sumf1 = 0.0f;
@@ -158,9 +159,9 @@ void q4k_gemv_2row_neon_v2(int n_blocks,
         sumf0 -= (yd * fp16_to_fp32(x0[i].dmin)) * (float)vaddvq_s32(mp0);
         sumf1 -= (yd * fp16_to_fp32(x1[i].dmin)) * (float)vaddvq_s32(mp1);
 
-        const uint8_t *restrict q4_0 = x0[i].qs;
-        const uint8_t *restrict q4_1 = x1[i].qs;
-        const int8_t  *restrict q8   = y[i].qs;
+        const uint8_t *Q4K_RESTRICT q4_0 = x0[i].qs;
+        const uint8_t *Q4K_RESTRICT q4_1 = x1[i].qs;
+        const int8_t  *Q4K_RESTRICT q8   = y[i].qs;
 
         int32x4_t acc0a = vdupq_n_s32(0), acc0b = vdupq_n_s32(0);
         int32x4_t acc1a = vdupq_n_s32(0), acc1b = vdupq_n_s32(0);
@@ -186,12 +187,13 @@ void q4k_gemv_2row_neon_v2(int n_blocks,
 }
 
 void q4k_gemv_4row_neon_v2(int n_blocks,
-                           const block_q4_K *restrict x0,
-                           const block_q4_K *restrict x1,
-                           const block_q4_K *restrict x2,
-                           const block_q4_K *restrict x3,
-                           const block_q8_K *restrict y,
-                           float *restrict out) {
+                           const block_q4_K *Q4K_RESTRICT x0,
+                           const block_q4_K *Q4K_RESTRICT x1,
+                           const block_q4_K *Q4K_RESTRICT x2,
+                           const block_q4_K *Q4K_RESTRICT x3,
+                           const block_q8_K *Q4K_RESTRICT y,
+                           float *Q4K_RESTRICT out) {
     q4k_gemv_2row_neon_v2(n_blocks, x0, x1, y, &out[0], &out[1]);
     q4k_gemv_2row_neon_v2(n_blocks, x2, x3, y, &out[2], &out[3]);
 }
+#endif /* defined(__aarch64__) && defined(__ARM_NEON) */

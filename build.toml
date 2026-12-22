@@ -1,0 +1,24 @@
+[general]
+name = "armv8_q4k"
+version = 1
+edition = 6
+backends = ["cpu"]
+
+[general.hub]
+repo-id = "ubermenchh/armv8-q4k-kernels"
+
+[torch]
+src = [
+  "torch-ext/torch_binding.cpp",
+  "torch-ext/torch_binding.h",
+]
+
+[kernel.armv8_q4k]
+language = "cpp"
+depends = ["torch"]
+include = ["kernels"]
+src = [
+  "csrc/q4k_gemv_cpu.cpp",
+  "kernels/q4k_neon_v2.c",
+  "kernels/q4k_scalar.c",
+]

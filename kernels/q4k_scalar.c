@@ -1,8 +1,8 @@
 #include "q4k_common.h"
 
 float q4k_dot_scalar(int n_blocks,
-                     const block_q4_K *restrict x,
-                     const block_q8_K *restrict y) {
+                     const block_q4_K *Q4K_RESTRICT x,
+                     const block_q8_K *Q4K_RESTRICT y) {
     float sumf = 0.0f;
 
     for (int i = 0; i < n_blocks; ++i) {

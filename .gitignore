@@ -1,5 +1,10 @@
+.env
+.env.*
 bench/bw_bench
 bench/q4k_bench
+build/
+result
+result-*
 *.o
 __pycache__/
 *.pyc

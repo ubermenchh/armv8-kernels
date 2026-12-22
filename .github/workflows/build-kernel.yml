@@ -1,0 +1,20 @@
+name: Build & Push HF Kernel (aarch64-linux)
+
+on:
+  push:
+    branches: [main]
+    paths: ["csrc/**", "kernels/**", "torch-ext/**", "build.toml", "flake.nix", "flake.lock"]
+  workflow_dispatch:
+
+jobs:
+  build-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - name: Validate build.toml
+        run: nix run github:huggingface/kernels#kernel-builder -- check-config
+      - name: Build and upload aarch64-linux kernel to HF Hub
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: nix run .#build-and-upload -L
