@@ -1,0 +1,217 @@
+diff --git a/ggml/src/ggml-cpu/arch/arm/quants.c b/ggml/src/ggml-cpu/arch/arm/quants.c
+index 4df806c..d6dfcd5 100644
+--- a/ggml/src/ggml-cpu/arch/arm/quants.c
++++ b/ggml/src/ggml-cpu/arch/arm/quants.c
+@@ -3022,6 +3022,91 @@ void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
+     }
+     *s = sumf;
+ #elif defined __ARM_NEON
++#if !defined(__ARM_FEATURE_DOTPROD)
++    /*
++     * ARMv8.0 non-dotprod optimized Q4_K x Q8_K kernel:
++     *  - Independent vld1q_{u8,s8} (fused to ldp, zero GCC OI-tuple mov copies)
++     *  - Stays in int16 across 8-product sums (|sum| <= 8*15*128 = 15,360 < 32,767)
++     *  - Interleaves low/high nibble smull+smlal2 chains (eliminates vaddq_s16)
++     *  - Applies 6-bit scales directly in NEON via indexed smlal/smlal2 (scales16)
++     *  - Only ONE vaddvq_s32 per 256-weight super-block (down from 8 horizontal stalls)
++     */
++    UNUSED(utmp);
++    const uint8x16_t m4b = vdupq_n_u8(0xf);
++    float sumf = 0.0f;
++
++    #define GGML_Q4K_ARMV80_PAIR(idx_lo, idx_hi)                                  \
++        do {                                                                      \
++            const uint8x16_t q4_0 = vld1q_u8(q4);                                 \
++            const uint8x16_t q4_1 = vld1q_u8(q4 + 16);                            \
++            q4 += 32;                                                             \
++                                                                                  \
++            const int8x16_t q8a0 = vld1q_s8(q8);                                  \
++            const int8x16_t q8a1 = vld1q_s8(q8 + 16);                             \
++            const int8x16_t q8b0 = vld1q_s8(q8 + 32);                             \
++            const int8x16_t q8b1 = vld1q_s8(q8 + 48);                             \
++            q8 += 64;                                                             \
++                                                                                  \
++            const int8x16_t lo0 = vreinterpretq_s8_u8(vandq_u8(q4_0, m4b));       \
++            const int8x16_t hi0 = vreinterpretq_s8_u8(vshrq_n_u8(q4_0, 4));       \
++            const int8x16_t lo1 = vreinterpretq_s8_u8(vandq_u8(q4_1, m4b));       \
++            const int8x16_t hi1 = vreinterpretq_s8_u8(vshrq_n_u8(q4_1, 4));       \
++                                                                                  \
++            int16x8_t p_lo = vmull_s8(vget_low_s8(lo0), vget_low_s8(q8a0));       \
++            int16x8_t p_hi = vmull_s8(vget_low_s8(hi0), vget_low_s8(q8b0));       \
++            p_lo = vmlal_high_s8(p_lo, lo0, q8a0);                                \
++            p_hi = vmlal_high_s8(p_hi, hi0, q8b0);                                \
++            p_lo = vmlal_s8(p_lo, vget_low_s8(lo1), vget_low_s8(q8a1));           \
++            p_hi = vmlal_s8(p_hi, vget_low_s8(hi1), vget_low_s8(q8b1));           \
++            p_lo = vmlal_high_s8(p_lo, lo1, q8a1);                                \
++            p_hi = vmlal_high_s8(p_hi, hi1, q8b1);                                \
++                                                                                  \
++            const int16x8_t both = vpaddq_s16(p_lo, p_hi);                        \
++            acc0 = vmlal_laneq_s16(acc0, vget_low_s16(both), scales16, idx_lo);   \
++            acc1 = vmlal_high_laneq_s16(acc1, both, scales16, idx_hi);            \
++        } while (0)
++
++    for (int i = 0; i < nb; ++i) {
++        uint32_t u0, u1, u2;
++        memcpy(&u0, x[i].scales + 0, 4);
++        memcpy(&u1, x[i].scales + 4, 4);
++        memcpy(&u2, x[i].scales + 8, 4);
++
++        const uint32_t sc0 = u0 & kmask1;
++        const uint32_t sc1 = (u2 & kmask2) | (((u0 >> 6) & kmask3) << 4);
++        const uint32_t mn0 = u1 & kmask1;
++        const uint32_t mn1 = ((u2 >> 4) & kmask2) | (((u1 >> 6) & kmask3) << 4);
++
++        const uint32x2_t sc_u32 = vset_lane_u32(sc1, vdup_n_u32(sc0), 1);
++        const uint32x2_t mn_u32 = vset_lane_u32(mn1, vdup_n_u32(mn0), 1);
++
++        const int16x8_t scales16 = vreinterpretq_s16_u16(vmovl_u8(vreinterpret_u8_u32(sc_u32)));
++        const int16x8_t mins16   = vreinterpretq_s16_u16(vmovl_u8(vreinterpret_u8_u32(mn_u32)));
++
++        const int16x8_t q8sums = vpaddq_s16(vld1q_s16(y[i].bsums), vld1q_s16(y[i].bsums + 8));
++        const int32x4_t mprod  = vmlal_high_s16(
++            vmull_s16(vget_low_s16(q8sums), vget_low_s16(mins16)), q8sums, mins16);
++
++        const float yd = y[i].d;
++        sumf -= (yd * GGML_CPU_FP16_TO_FP32(x[i].dmin)) * (float)vaddvq_s32(mprod);
++
++        const uint8_t * GGML_RESTRICT q4 = x[i].qs;
++        const int8_t  * GGML_RESTRICT q8 = y[i].qs;
++
++        int32x4_t acc0 = vdupq_n_s32(0);
++        int32x4_t acc1 = vdupq_n_s32(0);
++
++        GGML_Q4K_ARMV80_PAIR(0, 1);
++        GGML_Q4K_ARMV80_PAIR(2, 3);
++        GGML_Q4K_ARMV80_PAIR(4, 5);
++        GGML_Q4K_ARMV80_PAIR(6, 7);
++
++        sumf += (yd * GGML_CPU_FP16_TO_FP32(x[i].d)) * (float)vaddvq_s32(vaddq_s32(acc0, acc1));
++    }
++
++    #undef GGML_Q4K_ARMV80_PAIR
++    *s = sumf;
++#else
+     const uint8x16_t m4b = vdupq_n_u8(0xf);
+     const int32x4_t mzero = vdupq_n_s32(0);
+ 
+@@ -3083,6 +3168,7 @@ void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
+     }
+ 
+     *s = sumf;
++#endif
+ 
+ #else
+     UNUSED(x);
+@@ -3723,6 +3809,104 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
+     *s = sum;
+ 
+ #elif __ARM_NEON
++#if !defined(__ARM_FEATURE_DOTPROD)
++    /*
++     * ARMv8.0 non-dotprod optimized Q6_K x Q8_K kernel:
++     *  - For q6 in [0..63] and q8 in [-128..127], 4-product sum is in [-32256, +32004],
++     *    fitting safely in int16 ([-32768, +32767]) with zero overflow!
++     *  - Replaces 16x vaddvq_s32 horizontal stalls + 32x vpaddlq_s16 with pure-NEON
++     *    smull/smlal2 + vpaddq_s16 + indexed vmlal_laneq_s16 using q6scales, requiring
++     *    only ONE vaddvq_s32 per 256-weight super-block.
++     */
++    float sum = 0.0f;
++
++    const uint8x16_t m4b  = vdupq_n_u8(0x0f);
++    const uint8x16_t mone = vdupq_n_u8(3);
++
++    #define GGML_Q6K_ARMV80_PAIR(a, b, qa, qb, sc_v, l0, l1)                      \
++        do {                                                                      \
++            int16x8_t p0 = vmull_s8(vget_low_s8(a), vget_low_s8(qa));             \
++            int16x8_t p1 = vmull_s8(vget_low_s8(b), vget_low_s8(qb));             \
++            p0 = vmlal_high_s8(p0, (a), (qa));                                    \
++            p1 = vmlal_high_s8(p1, (b), (qb));                                    \
++            const int16x8_t both = vpaddq_s16(p0, p1);                            \
++            acc0 = vmlal_laneq_s16(acc0, vget_low_s16(both), (sc_v), l0);         \
++            acc1 = vmlal_high_laneq_s16(acc1, both, (sc_v), l1);                  \
++        } while (0)
++
++    for (int i = 0; i < nb; ++i) {
++        const float d_all = GGML_CPU_FP16_TO_FP32(x[i].d);
++
++        const uint8_t * GGML_RESTRICT q6 = x[i].ql;
++        const uint8_t * GGML_RESTRICT qh = x[i].qh;
++        const int8_t  * GGML_RESTRICT q8 = y[i].qs;
++
++        const int16x8_t q8s0 = vld1q_s16(y[i].bsums);
++        const int16x8_t q8s1 = vld1q_s16(y[i].bsums + 8);
++        const int8x16_t sc_raw = vld1q_s8(x[i].scales);
++        const int16x8_t sc_lo  = vmovl_s8(vget_low_s8(sc_raw));
++        const int16x8_t sc_hi  = vmovl_s8(vget_high_s8(sc_raw));
++
++        int32x4_t prod = vmull_s16(vget_low_s16(q8s0), vget_low_s16(sc_lo));
++        prod = vmlal_high_s16(prod, q8s0, sc_lo);
++        prod = vmlal_s16(prod, vget_low_s16(q8s1), vget_low_s16(sc_hi));
++        prod = vmlal_high_s16(prod, q8s1, sc_hi);
++        const int32_t isum_mins = vaddvq_s32(prod);
++
++        int32x4_t acc0 = vdupq_n_s32(0);
++        int32x4_t acc1 = vdupq_n_s32(0);
++
++        for (int j = 0; j < QK_K / 128; ++j) {
++            const int16x8_t sc_v = (j == 0) ? sc_lo : sc_hi;
++
++            const uint8x16_t qh0 = vld1q_u8(qh);
++            const uint8x16_t qh1 = vld1q_u8(qh + 16);
++            qh += 32;
++
++            const uint8x16_t ql0 = vld1q_u8(q6);
++            const uint8x16_t ql1 = vld1q_u8(q6 + 16);
++            const uint8x16_t ql2 = vld1q_u8(q6 + 32);
++            const uint8x16_t ql3 = vld1q_u8(q6 + 48);
++            q6 += 64;
++
++            /* First 64 weights (low nibbles of ql0..ql3 + bits [0..3] of qh0..qh1) */
++            const int8x16_t q8_0 = vld1q_s8(q8);
++            const int8x16_t q8_1 = vld1q_s8(q8 + 16);
++            const int8x16_t q8_2 = vld1q_s8(q8 + 32);
++            const int8x16_t q8_3 = vld1q_s8(q8 + 48);
++            q8 += 64;
++
++            const int8x16_t b0 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql0, m4b), vshlq_n_u8(vandq_u8(qh0, mone), 4)));
++            const int8x16_t b1 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql1, m4b), vshlq_n_u8(vandq_u8(qh1, mone), 4)));
++            GGML_Q6K_ARMV80_PAIR(b0, b1, q8_0, q8_1, sc_v, 0, 1);
++
++            const int8x16_t b2 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql2, m4b), vshlq_n_u8(vandq_u8(vshrq_n_u8(qh0, 2), mone), 4)));
++            const int8x16_t b3 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql3, m4b), vshlq_n_u8(vandq_u8(vshrq_n_u8(qh1, 2), mone), 4)));
++            GGML_Q6K_ARMV80_PAIR(b2, b3, q8_2, q8_3, sc_v, 2, 3);
++
++            /* Next 64 weights (high nibbles of ql0..ql3 + bits [4..7] of qh0..qh1) */
++            const int8x16_t q8_4 = vld1q_s8(q8);
++            const int8x16_t q8_5 = vld1q_s8(q8 + 16);
++            const int8x16_t q8_6 = vld1q_s8(q8 + 32);
++            const int8x16_t q8_7 = vld1q_s8(q8 + 48);
++            q8 += 64;
++
++            const int8x16_t b4 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql0, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(qh0, 4), mone), 4)));
++            const int8x16_t b5 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql1, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(qh1, 4), mone), 4)));
++            GGML_Q6K_ARMV80_PAIR(b4, b5, q8_4, q8_5, sc_v, 4, 5);
++
++            const int8x16_t b6 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql2, 4), vshlq_n_u8(vshrq_n_u8(qh0, 6), 4)));
++            const int8x16_t b7 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql3, 4), vshlq_n_u8(vshrq_n_u8(qh1, 6), 4)));
++            GGML_Q6K_ARMV80_PAIR(b6, b7, q8_6, q8_7, sc_v, 6, 7);
++        }
++
++        const int32_t isum = vaddvq_s32(vaddq_s32(acc0, acc1));
++        sum += d_all * y[i].d * (float)(isum - 32 * isum_mins);
++    }
++
++    #undef GGML_Q6K_ARMV80_PAIR
++    *s = sum;
++#else
+     float sum = 0;
+ 
+     const uint8x16_t m4b = vdupq_n_u8(0xF);
+@@ -3816,6 +4000,7 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
+ 
+     }
+     *s = sum;
++#endif
+ #else
+     UNUSED(x);
+     UNUSED(y);

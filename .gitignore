@@ -1,0 +1,6 @@
+bench/bw_bench
+bench/q4k_bench
+*.o
+__pycache__/
+*.pyc
+armv8-neon-kernels-plan.md
