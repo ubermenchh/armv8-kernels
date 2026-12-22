@@ -2,6 +2,9 @@
 #include <ATen/Parallel.h>
 
 #include "q4k_common.h"
+/* kernel-builder CMake enables LANGUAGES CXX only; include C kernels directly */
+#include "q4k_scalar.c"
+#include "q4k_neon_v2.c"
 
 void q4k_gemv_cpu(torch::Tensor &out,
                   const torch::Tensor &w_q4k,

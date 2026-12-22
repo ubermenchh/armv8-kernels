@@ -20,6 +20,7 @@ depends = ["torch"]
 include = ["kernels"]
 src = [
   "csrc/q4k_gemv_cpu.cpp",
+  "kernels/q4k_common.h",
   "kernels/q4k_neon_v2.c",
   "kernels/q4k_scalar.c",
 ]
