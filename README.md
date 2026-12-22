@@ -98,28 +98,56 @@ Applying [`patch/llama.cpp-a73.patch`](patch/llama.cpp-a73.patch) (which optimiz
 
 ---
 
+## Roofline Reality Check: Why Speculative Decoding (`LFM3-DFlash2`) Loses on ARMv8.0
+
+Hardware-aware speculative decoding ([LFM3-DFlash2](https://www.liquid.ai/blog/lfm3-dflash2)) delivers 3.4×–4.5× speedups on Apple M5 Max GPUs and Snapdragon 8 Elite NPUs because their compute ridge points sit at 30–100+ Ops/Byte — verifying a draft tree of 15–34 tokens takes nearly the same wall time as 1 token.
+
+On **ARMv8.0-A CPU (`argus`, Exynos 9611)**, the Roofline model predicts the opposite, and A/B testing on `LFM3-1.7B-Q4_K_M` (`--temp 0`, `cpu2–7`, `-t 6 -tb 4`) confirms it:
+
+| Mode | Prompt (`pp`) | Generation (`tg`) | vs. Baseline | Output |
+|---|---:|---:|---:|---|
+| **Baseline (no drafter, custom NEON kernels)** | `14.4 t/s` | **`7.2 t/s`** | **1.00× (Winner)** | Exact match |
+| `DFlash2` (`--spec-draft-n-max 3`) | `13.1 t/s` | `3.2 t/s` | `0.44× (-56%)` | Exact match |
+| `DFlash2` (`--spec-draft-n-max 5`) | `12.6 t/s` | `2.1 t/s` | `0.29× (-71%)` | Exact match |
+| `DFlash2` (`--spec-draft-n-max 7`) | `12.8 t/s` | `1.6 t/s` | `0.22× (-78%)` | Exact match |
+
+**Why:**
+1. **Low ARMv8.0 compute ridge point (`~6.8 Ops/Byte`):** Without `dotprod`/`i8mm`/NPU, single-token `Q4_K` decode (`3.56 Ops/Byte`) is already halfway to the compute ceiling — there is almost no spare matrix FLOP budget to verify multi-token trees "for free".
+2. **Column-by-column verification below SGEMM threshold:** Batches of `4–8` tokens fall below OpenBLAS's SGEMM threshold (`n >= 32`), and `llama.cpp` uses `nrc == 1` on non-`i8mm` ARMv8.0, so verifying `n` drafted tokens re-streams the `1.02 GiB` model `n` times through `vec_dot` — **plus** the `197 MB` drafter on every step. On legacy ARMv8.0 CPUs, faster single-token NEON kernels beat speculative decoding outright.
+
+---
+
 ## Repository Layout
 
 ```text
-├── Makefile                   # make all | bench | sweep | bw | asm | plot
-├── LICENSE                    # MIT
+├── Makefile                        # make all | bench | sweep | bw | asm | plot
+├── LICENSE                         # MIT
+├── build.toml                      # Hugging Face Kernels (edition 6, cpp-cpu) manifest
+├── flake.nix                       # Hermetic Nix flake for aarch64-linux PyTorch builds
+├── .github/workflows/
+│   └── build-kernel.yml            # Native ubuntu-24.04-arm CI build & HF Hub upload
 ├── bench/
-│   ├── bw_bench.c             # LPDDR4X streaming read bandwidth ceiling
-│   └── q4k_bench.c            # Bit-exact verifier + GiB/s + ASCII bars + results.csv
+│   ├── bw_bench.c                  # LPDDR4X streaming read bandwidth ceiling
+│   └── q4k_bench.c                 # Bit-exact verifier + GiB/s + ASCII bars + results.csv
 ├── kernels/
-│   ├── q4k_common.h           # Exact 144B block_q4_K & 292B block_q8_K + scalar fcvt
-│   ├── q4k_scalar.c           # Plain C truth oracle
-│   ├── q4k_ggml_ref.c         # Exact copy of upstream llama.cpp ARMv8.0 fallback
-│   ├── q4k_neon_v1.c          # Custom v1: int16 smull/smlal2 + vpaddq_s16 + lane smlal
-│   └── q4k_neon_v2.c          # Custom v2: ldp-fused 1-row winner + 2-row comparison
+│   ├── q4k_common.h                # Exact 144B block_q4_K & 292B block_q8_K + scalar fcvt
+│   ├── q4k_scalar.c                # Plain C truth oracle
+│   ├── q4k_ggml_ref.c              # Exact copy of upstream llama.cpp ARMv8.0 fallback
+│   ├── q4k_neon_v1.c               # Custom v1: int16 smull/smlal2 + vpaddq_s16 + lane smlal
+│   └── q4k_neon_v2.c               # Custom v2: ldp-fused 1-row winner + 2-row comparison
+├── csrc/
+│   └── q4k_gemv_cpu.cpp            # PyTorch CPU op wrapper (at::parallel_for)
+├── torch-ext/
+│   ├── torch_binding.{h,cpp}       # TORCH_LIBRARY_EXPAND registration
+│   └── armv8_q4k/__init__.py       # Python entrypoint for kernels.get_kernel()
 ├── tools/
-│   ├── hud.py                 # Live Exynos 9611 terminal HUD (MHz, load, RAM, W, °C)
-│   └── plot_svg.py            # Zero-dependency SVG progression & roofline generator
+│   ├── hud.py                      # Live Exynos 9611 terminal HUD (MHz, load, RAM, W, °C)
+│   └── plot_svg.py                 # Zero-dependency SVG progression & roofline generator
 ├── assets/
-│   ├── progression.svg        # Generated from results.csv
-│   └── roofline.svg           # Generated from results.csv
+│   ├── progression.svg             # Generated from results.csv
+│   └── roofline.svg                # Generated from results.csv
 └── patch/
-    └── llama.cpp-a73.patch    # Clean upstream-style patch for llama.cpp (Q4_K + Q6_K)
+    └── llama.cpp-a73.patch         # Clean upstream-style patch for llama.cpp (Q4_K + Q6_K)
 ```
 
 ---
