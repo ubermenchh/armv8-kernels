@@ -10,7 +10,7 @@ Built and measured on a **Samsung Galaxy M31s (Exynos 9611)**: 4× Cortex-A53 @ 
 
 - **1.83× faster single-core `Q4_K × Q8_K` compute** vs `llama.cpp`'s ARMv8.0 fallback (`2.11 → 3.87 GiB/s` on 1× Cortex-A73, `232 → 140` instructions, `0` NEON stack spills).
 - **89–99% of measured LPDDR4X read ceiling** across 4× A73 (`9.07 GiB/s`) and heterogeneous big.LITTLE (`10.08 GiB/s` on 6 cores, `10.23 GiB/s` on 8 cores with dynamic scheduling).
-- **+18.3% to +21.5% real end-to-end `llama.cpp` decode speedup** (`tg128`) on `LFM2.5-1.2B-Instruct-Q4_K_M`, and **+11.9%** on `Qwen3.5-2B-Q4_K_M` via [`patch/llama.cpp-a73.patch`](patch/llama.cpp-a73.patch).
+- **+26.4% to +32.9% real end-to-end `llama.cpp` decode speedup** (`tg128`) on `LFM3-1.7B-Q4_K_M` (`5.41 → 7.19 t/s`), **+18.3% to +21.5%** on `LFM2.5-1.2B-Instruct-Q4_K_M` (`8.89 → 10.80 t/s`, `11.88 t/s` live HTTP), and **+11.9%** on `Qwen3.5-2B-Q4_K_M` via [`patch/llama.cpp-a73.patch`](patch/llama.cpp-a73.patch).
 
 ![Kernel Progression](assets/progression.svg)
 
@@ -90,6 +90,8 @@ Applying [`patch/llama.cpp-a73.patch`](patch/llama.cpp-a73.patch) (which optimiz
 |---|---|---:|---:|---:|
 | `LFM2.5-1.2B-Instruct-Q4_K_M` (`694.76 MiB`) | `4× A73` (`-t 4 -fa 1`) | `8.56 ± 0.12 t/s` | **`10.13 ± 0.07 t/s`** | **+18.3%** |
 | `LFM2.5-1.2B-Instruct-Q4_K_M` (`694.76 MiB`) | `4× A73 + 2× A53` (`-t 6 -fa 1`) | `8.89 ± 0.31 t/s` | **`10.80 ± 0.38 t/s`** | **+21.5%** |
+| **`LFM3-1.7B-Q4_K_M`** (`1.02 GiB`) | `4× A73` (`-t 4 -fa 1`) | `5.31 ± 0.04 t/s` | **`6.71 ± 0.04 t/s`** | **+26.4%** |
+| **`LFM3-1.7B-Q4_K_M`** (`1.02 GiB`) | `4× A73 + 2× A53` (`-t 6 -fa 1`) | `5.41 ± 0.07 t/s` | **`7.19 ± 0.10 t/s`** | **+32.9%** |
 | `Qwen3.5-2B-Q4_K_M` (`1.18 GiB`) | `4× A73` (`-t 4 -fa 1`) | `4.45 ± 0.04 t/s` | **`4.98 ± 0.02 t/s`** | **+11.9%** |
 
 *(Prompt processing `pp128` runs via OpenBLAS SGEMM when built with `GGML_BLAS=ON`; decode `tg128` runs directly through our patched `Q4_K` + `Q6_K` NEON kernels. Greedy `temp=0` generation verified coherent at `11.3 t/s` on 4× A73.)*
