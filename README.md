@@ -96,6 +96,21 @@ Applying [`patch/llama.cpp-a73.patch`](patch/llama.cpp-a73.patch) (which optimiz
 
 *(Prompt processing `pp128` runs via OpenBLAS SGEMM when built with `GGML_BLAS=ON`; decode `tg128` runs directly through our patched `Q4_K` + `Q6_K` NEON kernels. Greedy `temp=0` generation verified coherent at `11.3 t/s` on 4× A73.)*
 
+### Hardware-Aware big.LITTLE Guided Work-Stealing (`ggml-cpu.c`)
+
+[`patch/llama.cpp-a73.patch`](patch/llama.cpp-a73.patch) also includes a sysfs-detected (`cpuinfo_max_freq` + process affinity mask) big.LITTLE guided row-stealer for `ggml_compute_forward_mul_mat` (`nr1 == 1`): big cores pull 32–256 row sequential chunks, while LITTLE cores pull smaller 16–64 row chunks and stop claiming inside a tail guard so they never stall fast cores at `ggml_barrier` (zero overhead on homogeneous CPUs).
+
+Warm A/B test (`taskset -c 0–7`, `--poll 0`, `tg128`, `r=3`, both runs with our patched NEON kernels):
+
+| Model | Threads | Upstream `ggml-cpu.c` | **big.LITTLE Guided** | Delta |
+|---|---:|---:|---:|---:|
+| `LFM2.5-1.2B-Instruct-Q4_K_M` | `6t` | `11.01 ± 0.25 t/s` | **`11.21 ± 0.76 t/s`** (`11.63` cool) | **+1.8%** |
+| `LFM2.5-1.2B-Instruct-Q4_K_M` | `7t` | `10.37 ± 0.49 t/s` | **`11.03 ± 0.09 t/s`** | **+6.4%** *(5× tighter σ)* |
+| `LFM3-1.7B-Q4_K_M` | `6t` | `7.05 ± 0.04 t/s` | **`7.14 ± 0.04 t/s`** (`7.34` cool) | **+1.3%** |
+| `LFM3-1.7B-Q4_K_M` | `7t` | `6.63 ± 0.12 t/s` | **`6.99 ± 0.19 t/s`** | **+5.4%** |
+
+**Why `-t 6` beats `-t 8` on Exynos 9611:** Even pure `bw_bench` peaks at 7 cores (`10.41 GiB/s`) and drops at 8 cores (`8.02 GiB/s`) because `cpu0` services Android/Linux IRQs and background daemons; saturating all 8 cores with 8 busy threads triggers global barrier stalls on OS preemptions. Leaving 1–2 LITTLE cores free (`-t 6 --poll 0`) is the physical sweet spot.
+
 ---
 
 ## Roofline Reality Check: Why Speculative Decoding (`LFM3-DFlash2`) Loses on ARMv8.0

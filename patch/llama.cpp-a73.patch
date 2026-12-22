@@ -215,3 +215,156 @@ index 4df806c..d6dfcd5 100644
  #else
      UNUSED(x);
      UNUSED(y);
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index dc1a349..d8b8dd0 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1358,6 +1358,72 @@ static void ggml_compute_forward_mul_mat_scale(
+     }
+ }
+ 
++#if defined(__linux__)
++static pthread_once_t g_bl_once = PTHREAD_ONCE_INIT;
++static uint8_t        g_bl_is_little[64];
++static int            g_bl_hetero = 0;
++
++static void ggml_bl_detect_once(void) {
++    unsigned long max_freq[64] = { 0 };
++    unsigned long global_max   = 0;
++
++    for (int cpu = 0; cpu < 64; ++cpu) {
++        char path[96];
++        snprintf(path, sizeof(path),
++                 "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
++        FILE * f = fopen(path, "r");
++        if (!f) {
++            continue;
++        }
++        unsigned long freq = 0;
++        if (fscanf(f, "%lu", &freq) == 1 && freq > 0) {
++            max_freq[cpu] = freq;
++            if (freq > global_max) {
++                global_max = freq;
++            }
++        }
++        fclose(f);
++    }
++    if (global_max == 0) {
++        return;
++    }
++
++    cpu_set_t mask;
++    CPU_ZERO(&mask);
++    const int have_mask = (sched_getaffinity(0, sizeof(mask), &mask) == 0);
++
++    int n_big = 0, n_little = 0;
++    for (int cpu = 0; cpu < 64; ++cpu) {
++        if (max_freq[cpu] == 0) {
++            continue;
++        }
++        const uint8_t little = (max_freq[cpu] * 100UL < global_max * 85UL) ? 1 : 0;
++        g_bl_is_little[cpu] = little;
++        if (!have_mask || CPU_ISSET(cpu, &mask)) {
++            if (little) {
++                n_little++;
++            } else {
++                n_big++;
++            }
++        }
++    }
++    g_bl_hetero = (n_big > 0 && n_little > 0) ? 1 : 0;
++}
++
++static inline int ggml_bl_is_heterogeneous(void) {
++    pthread_once(&g_bl_once, ggml_bl_detect_once);
++    return g_bl_hetero;
++}
++
++static inline int ggml_bl_is_little_cpu(void) {
++    const int cpu = sched_getcpu();
++    return (cpu >= 0 && cpu < 64) ? g_bl_is_little[cpu] : 0;
++}
++#else
++static inline int ggml_bl_is_heterogeneous(void) { return 0; }
++static inline int ggml_bl_is_little_cpu(void)    { return 0; }
++#endif
++
+ void ggml_compute_forward_mul_mat(
+         const struct ggml_compute_params * params,
+               struct ggml_tensor * dst) {
+@@ -1487,9 +1553,18 @@ UseGgmlGemm1:;
+     #endif
+     }
+ 
++    const int64_t nr0_check = ne0;
++    const int64_t nr1_check = ne1 * ne2 * ne3;
++    const bool use_bl_guided = ggml_bl_is_heterogeneous() &&
++                               (nr1_check == 1) &&
++                               (nr0_check >= 128) &&
++                               (nr0_check <= INT_MAX) &&
++                               (nth > 1) &&
++                               !ggml_is_numa();
++
+     if (ith == 0) {
+-        // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
+-        atomic_store_explicit(&params->threadpool->current_chunk, nth, memory_order_relaxed);
++        // Every thread starts at ith (or row 0 for big.LITTLE guided work-stealing).
++        atomic_store_explicit(&params->threadpool->current_chunk, use_bl_guided ? 0 : nth, memory_order_relaxed);
+     }
+ 
+     ggml_barrier(params->threadpool);
+@@ -1525,6 +1600,54 @@ UseGgmlGemm2:;
+     // This is the size of the rest of the dimensions of the result
+     const int64_t nr1 = ne1 * ne2 * ne3;
+ 
++    // Heterogeneous big.LITTLE guided row-stealing for decode (nr1 == 1):
++    //  - Fast (big) cores claim larger sequential chunks (32..256 rows).
++    //  - Slow (LITTLE) cores claim smaller chunks (16..64 rows) and stop claiming
++    //    inside the tail guard (unless ith == 0) so they never stall fast cores at the barrier.
++    if (use_bl_guided) {
++        const int is_little = ggml_bl_is_little_cpu();
++        const int64_t tail_guard = MIN(nr0 / 4, (int64_t)192);
++        const int64_t align_rows = MAX(vec_dot_num_rows, (int64_t)16);
++
++        for (;;) {
++            const int64_t cur = atomic_load_explicit(&params->threadpool->current_chunk, memory_order_relaxed);
++            const int64_t rem = nr0 - cur;
++            if (rem <= 0) {
++                break;
++            }
++            if (is_little && ith != 0 && rem <= tail_guard) {
++                break;
++            }
++
++            int64_t chunk;
++            if (is_little) {
++                chunk = rem / (3 * nth);
++                if (chunk < 16) chunk = 16;
++                if (chunk > 64) chunk = 64;
++            } else {
++                chunk = rem / nth;
++                if (chunk < 32) chunk = 32;
++                if (chunk > 256) chunk = 256;
++            }
++            chunk = GGML_PAD(chunk, align_rows);
++
++            const int64_t ir0_start = atomic_fetch_add_explicit(&params->threadpool->current_chunk, (int)chunk, memory_order_relaxed);
++            if (ir0_start >= nr0) {
++                break;
++            }
++            const int64_t ir0_end = MIN(ir0_start + chunk, nr0);
++
++            int64_t num_rows_per_vec_dot = vec_dot_num_rows;
++            if ((nr0 % 2 != 0) || (ne11 % 2 != 0) || ((ir0_end - ir0_start) % 2 != 0) || (dst->type != GGML_TYPE_F32)) {
++                num_rows_per_vec_dot = 1;
++            }
++            ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, 0, 1);
++        }
++
++        ggml_compute_forward_mul_mat_scale(params, dst);
++        return;
++    }
++
+     // Now select a reasonable chunk size.
+     int chunk_size = 16;
+ 
